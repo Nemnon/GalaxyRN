@@ -46,6 +46,24 @@ let trlAudioJanus = null;
 let trlAudioStream = null;
 
 let attempts = 0;
+let retryTimer = null;
+
+const clearRetryTimer = () => {
+  if (retryTimer) {
+    BackgroundTimer.clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+};
+
+// Keep retrying in the background: on a mobile network an outage can last
+// 30 minutes and the driver cannot tap anything to bring the sound back.
+const scheduleRestartRetry = delay => {
+  if (retryTimer) return;
+  retryTimer = BackgroundTimer.setTimeout(() => {
+    retryTimer = null;
+    useShidurStore.getState().restartShidur();
+  }, delay);
+};
 
 let prefetchedSrvPromise = null;
 let prefetchedSrvTimestamp = null;
@@ -75,12 +93,6 @@ const clearPrefetchedSrvServer = () => {
 const initStream = async (media, _janusStream) => {
   if (!janus) return [];
   try {
-    _janusStream.onStatus = async (srv, status) => {
-      logger.warn(NAMESPACE, 'janus status: ', status);
-      if (status === 'offline') {
-        get().restartShidur();
-      }
-    };
     await janus.attach(_janusStream);
     logger.debug(NAMESPACE, 'attach media', media);
     await _janusStream.init(media);
@@ -268,6 +280,8 @@ export const useShidurStore = create((set, get) => ({
 
   cleanJanus: async () => {
     const span = addSpan(ROOM_SESSION, 'shidur.cleanJanus', { NAMESPACE });
+    clearRetryTimer();
+    attempts = 0;
     if (!janus || get().cleanWIP) {
       finishSpan(span, 'duplicate', NAMESPACE);
       return;
@@ -313,7 +327,9 @@ export const useShidurStore = create((set, get) => ({
 
   prepareShidur: async (isPlay = get().isPlay) => {
     addFinishSpan(ROOM_SESSION, 'shidur.prepareShidur', { NAMESPACE });
-    set({ isPlay, cleanWIP: false, shidurWIP: false });
+    clearRetryTimer();
+    attempts = 0;
+    set({ isPlay, cleanWIP: false, shidurWIP: false, withRestart: false });
     try {
       await get().initMedias();
     } catch (error) {
@@ -350,11 +366,15 @@ export const useShidurStore = create((set, get) => ({
     }
 
     try {
-      await Promise.all([get().initVideoHandle(), get().initAudioHandles()]);
+      await rejectTimeoutPromise(
+        Promise.all([get().initVideoHandle(), get().initAudioHandles()]),
+        15000
+      );
       set({ shidurWIP: false });
       finishSpan(span, 'ok', NAMESPACE);
     } catch (error) {
       logger.error(NAMESPACE, 'Error during initShidur:', error);
+      // Release the WIP flag so restartShidur() is not blocked forever.
       set({ shidurWIP: false });
       setSpanAttributes(span, { error });
       finishSpan(span, 'internal_error', NAMESPACE);
@@ -503,32 +523,30 @@ export const useShidurStore = create((set, get) => ({
       return;
     }
 
+    clearRetryTimer();
     set({ shidurWIP: true });
 
     try {
-      if (attempts > 3) {
-        logger.error(NAMESPACE, 'Failed to restart shidur', attempts);
-        attempts = 0;
-        set({ shidurWIP: false, withRestart: true });
-        return;
-      }
       const isPlay = get().isPlay;
       logger.debug(NAMESPACE, 'restartShidur', isPlay);
       await get().cleanJanus();
       set({ isPlay });
       await get().initShidur();
       attempts = 0;
+      set({ shidurWIP: false, withRestart: false });
     } catch (error) {
       attempts++;
-      set({ shidurWIP: false });
-      get().restartShidur();
       logger.error(NAMESPACE, 'Error during restartShidur:', error);
-      return;
+      // Show the retry panel after a few failures, but keep retrying by itself.
+      set({ shidurWIP: false, withRestart: attempts > 3 });
+      scheduleRestartRetry(
+        Math.min(30000, 2000 * Math.pow(2, Math.min(4, attempts)))
+      );
     }
-    set({ shidurWIP: false });
   },
 
   retryShidurAfterWait: async () => {
+    clearRetryTimer();
     set({ withRestart: false });
     await get().restartShidur();
   },
@@ -756,10 +774,10 @@ export const useShidurStore = create((set, get) => ({
     logger.debug(NAMESPACE, 'toggleIsOriginal key', key);
     get().setAudio(key);
   },
-  reconnectMqtt: () => {
+  reconnectMqtt: async () => {
     logger.debug(NAMESPACE, 'reconnectMqtt', !!janus);
     if (janus) {
-      janus.reconnectMqtt();
+      await janus.reconnectMqtt();
       logger.info(NAMESPACE, 'reconnectMqtt janus');
     }
   },

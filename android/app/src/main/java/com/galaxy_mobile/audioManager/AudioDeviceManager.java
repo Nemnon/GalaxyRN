@@ -219,12 +219,40 @@ public class AudioDeviceManager {
         }
     }
 
+    private boolean hasBluetoothHeadset() {
+        try {
+            if (audioManager != null) {
+                for (AudioDeviceInfo device : audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                    if (device.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                        return true;
+                    }
+                }
+            }
+            BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+            if (adapter != null && adapter.getState() == BluetoothAdapter.STATE_ON) {
+                return adapter.getProfileConnectionState(BluetoothProfile.HEADSET)
+                        == BluetoothProfile.STATE_CONNECTED;
+            }
+        } catch (Exception e) {
+            GxyLogger.e(TAG, "hasBluetoothHeadset() error", e);
+        }
+        return false;
+    }
+
     private void enableBluetoothSco() {
         SentrySpanHelper span = SentrySpanHelper.start("audio.bluetooth.enable_sco")
                 .setDescription("Enable Bluetooth SCO");
 
         try {
             if (audioManager != null) {
+                // startBluetoothSco() without a connected headset makes the system
+                // keep a bt_sco route with an empty address for this client, and
+                // the app stays silent until the route is set again.
+                if (!hasBluetoothHeadset()) {
+                    GxyLogger.d(TAG, "No Bluetooth headset connected, skip startBluetoothSco()");
+                    span.finish(SpanStatus.FAILED_PRECONDITION);
+                    return;
+                }
                 audioManager.startBluetoothSco();
             }
             span.finishOk();
@@ -240,8 +268,11 @@ public class AudioDeviceManager {
 
         try {
             if (audioManager != null) {
+                // stopBluetoothSco() always: it also releases a SCO request that
+                // failed to start, otherwise the client route stays on bt_sco.
+                audioManager.stopBluetoothSco();
                 if (audioManager.isBluetoothScoOn()) {
-                    audioManager.stopBluetoothSco();
+                    audioManager.setBluetoothScoOn(false);
                 }
             }
             span.finishOk();

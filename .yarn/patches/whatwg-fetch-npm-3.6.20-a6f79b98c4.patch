@@ -1,0 +1,76 @@
+diff --git a/dist/fetch.umd.js b/dist/fetch.umd.js
+index 7a0d852f2bad0f0322f4c40656b926066dacdfe3..63d2786ff64f5ecad98deec3a0e059c866ecce15 100644
+--- a/dist/fetch.umd.js
++++ b/dist/fetch.umd.js
+@@ -557,27 +557,21 @@
+         }
+         options.url = 'responseURL' in xhr ? xhr.responseURL : options.headers.get('X-Request-URL');
+         var body = 'response' in xhr ? xhr.response : xhr.responseText;
+-        setTimeout(function() {
+-          resolve(new Response(body, options));
+-        }, 0);
++        // GalaxyRN: resolve directly. A setTimeout(..., 0) never fires while the
++        // app is in background, so the fetch promise hung until foreground.
++        resolve(new Response(body, options));
+       };
+ 
+       xhr.onerror = function() {
+-        setTimeout(function() {
+-          reject(new TypeError('Network request failed'));
+-        }, 0);
++        reject(new TypeError('Network request failed'));
+       };
+ 
+       xhr.ontimeout = function() {
+-        setTimeout(function() {
+-          reject(new TypeError('Network request timed out'));
+-        }, 0);
++        reject(new TypeError('Network request timed out'));
+       };
+ 
+       xhr.onabort = function() {
+-        setTimeout(function() {
+-          reject(new exports.DOMException('Aborted', 'AbortError'));
+-        }, 0);
++        reject(new exports.DOMException('Aborted', 'AbortError'));
+       };
+ 
+       function fixUrl(url) {
+diff --git a/fetch.js b/fetch.js
+index f39a983a0e8a6d9b6bdd82bd8832b3e45d88e033..3f23a494177091dc7b0a4ec690ba42ab29779801 100644
+--- a/fetch.js
++++ b/fetch.js
+@@ -551,27 +551,21 @@ export function fetch(input, init) {
+       }
+       options.url = 'responseURL' in xhr ? xhr.responseURL : options.headers.get('X-Request-URL')
+       var body = 'response' in xhr ? xhr.response : xhr.responseText
+-      setTimeout(function() {
+-        resolve(new Response(body, options))
+-      }, 0)
++      // GalaxyRN: resolve directly. A setTimeout(..., 0) never fires while the
++      // app is in background, so the fetch promise hung until foreground.
++      resolve(new Response(body, options))
+     }
+ 
+     xhr.onerror = function() {
+-      setTimeout(function() {
+-        reject(new TypeError('Network request failed'))
+-      }, 0)
++      reject(new TypeError('Network request failed'))
+     }
+ 
+     xhr.ontimeout = function() {
+-      setTimeout(function() {
+-        reject(new TypeError('Network request timed out'))
+-      }, 0)
++      reject(new TypeError('Network request timed out'))
+     }
+ 
+     xhr.onabort = function() {
+-      setTimeout(function() {
+-        reject(new DOMException('Aborted', 'AbortError'))
+-      }, 0)
++      reject(new DOMException('Aborted', 'AbortError'))
+     }
+ 
+     function fixUrl(url) {

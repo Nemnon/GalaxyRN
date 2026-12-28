@@ -15,7 +15,11 @@ import { useShidurStore } from '../zustand/shidur';
 import { useSubtitleStore } from '../zustand/subtitle';
 import { useUserStore } from '../zustand/user';
 import { useVersionStore } from '../zustand/version';
-import { waitConnection } from './connection-monitor';
+import {
+  notifyConnectionRestored,
+  notifyMqttConnected,
+  waitConnection,
+} from './connection-monitor';
 import { CONNECTION } from './sentry/constants';
 import { addFinishSpan, addSpan, finishSpan } from './sentry/sentryHelper';
 
@@ -24,7 +28,10 @@ import kc from '../auth/keycloak';
 
 const mqttTimeout = 5 * 60;
 const mqttKeepalive = 15;
-const MAX_RECONNECT_ATTEMPTS = 20;
+// Keep reconnecting for as long as the app runs: on the road the network can
+// be gone for 30 minutes or more. The delay doubles up to the maximum.
+const RECONNECT_BACKOFF_BASE_MS = 1500;
+const RECONNECT_BACKOFF_MAX_MS = 30000;
 
 const NAMESPACE = 'Mqtt';
 
@@ -45,6 +52,7 @@ class MqttMsg {
     this.reconnecting = false;
     this.reconnectAttempts = 0;
     this.clientId = null;
+    this.reconnectTimer = null;
     // Set when the broker rejected our credentials at CONNECT (code 134), so
     // the next reconnect forces a token refresh even if `exp` looks fine.
     this.forceTokenRefresh = false;
@@ -260,11 +268,30 @@ class MqttMsg {
       }
 
       if (this.wasConnected) {
-        useShidurStore.getState().reconnectMqtt();
-        useFeedsStore.getState().reconnectMqtt();
+        // MQTT came back after a drop (VPN switch, Wi-Fi <-> mobile, long
+        // outage). Resubscribe first, then restart ICE on every active peer
+        // connection: old candidates point to the old network.
+        const resubscribe = async () => {
+          try {
+            await useShidurStore.getState().reconnectMqtt();
+          } catch (e) {
+            logger.error(NAMESPACE, 'shidur reconnectMqtt error', e);
+          }
+          try {
+            await useFeedsStore.getState().reconnectMqtt();
+          } catch (e) {
+            logger.error(NAMESPACE, 'feeds reconnectMqtt error', e);
+          }
+        };
+        resubscribe().finally(() => notifyConnectionRestored());
       }
 
       this.wasConnected = true;
+      if (this.reconnectTimer) {
+        BackgroundTimer.clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      notifyMqttConnected();
       finishSpan(connectSpan, 'ok', NAMESPACE);
     });
 
@@ -284,7 +311,7 @@ class MqttMsg {
         NAMESPACE,
       });
       logger.debug(NAMESPACE, 'mqtt on close, scheduling reconnect');
-      this.reconnect();
+      this.scheduleReconnect();
     });
 
     this.mq.on('disconnect', data => {
@@ -296,6 +323,9 @@ class MqttMsg {
       }
       if (data?.reasonCode === 135) {
         logger.warn(NAMESPACE, 'Not authorized', data);
+        // Same as 134: the broker rejected the token, so reconnect must
+        // refresh it instead of resending the same rejected one.
+        this.forceTokenRefresh = true;
       }
     });
 
@@ -425,16 +455,7 @@ class MqttMsg {
     }
 
     this.reconnectAttempts += 1;
-    if (this.reconnectAttempts > MAX_RECONNECT_ATTEMPTS) {
-      logger.warn(
-        NAMESPACE,
-        'reconnect: exceeded max reconnect attempts, leaving room',
-        this.reconnectAttempts
-      );
-      this.reconnectAttempts = 0;
-      useInRoomStore.getState().exitRoom('mqtt-max-reconnect');
-      return;
-    }
+    logger.debug(NAMESPACE, 'reconnect attempt', this.reconnectAttempts);
 
     this.reconnecting = true;
     const reconnectSpan = addSpan(CONNECTION, 'mqtt.reconnect', { NAMESPACE });
@@ -455,14 +476,36 @@ class MqttMsg {
     } catch (error) {
       logger.error(NAMESPACE, 'reconnect error', error);
       finishSpan(reconnectSpan, 'internal_error', NAMESPACE);
+      // Without a retry nothing triggers another attempt until the network
+      // changes: the client stays dead while the app looks connected.
+      this.scheduleReconnect();
     } finally {
       this.reconnecting = false;
     }
   };
 
+  scheduleReconnect = delay => {
+    if (this.reconnectTimer || !this.mq) return;
+    if (!delay) {
+      delay = Math.min(
+        RECONNECT_BACKOFF_MAX_MS,
+        RECONNECT_BACKOFF_BASE_MS *
+          Math.pow(2, Math.min(5, this.reconnectAttempts))
+      );
+    }
+    this.reconnectTimer = BackgroundTimer.setTimeout(() => {
+      this.reconnectTimer = null;
+      this.reconnect();
+    }, delay);
+  };
+
   end = async () => {
     const endSpan = addSpan(CONNECTION, 'mqtt.end');
     logger.debug(NAMESPACE, 'start of mqttend', this.mq);
+    if (this.reconnectTimer) {
+      BackgroundTimer.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (!this.mq) {
       finishSpan(endSpan, 'ok', NAMESPACE);
       return;

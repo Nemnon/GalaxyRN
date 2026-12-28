@@ -19,15 +19,29 @@ export const NET_INFO_STATE_CONNECTED = 'CONNECTED';
 export const NET_INFO_STATE_DISCONNECTED = 'DISCONNECTED';
 
 const NAMESPACE = 'ConnectionMonitor';
+// Seconds without network before the app gives up and tears the session down.
+// Used only when the user is NOT in a room. In a room (broadcast or ten) the
+// app keeps trying for as long as it takes: a mobile outage on the road can
+// last 30 minutes or more.
 const MAX_CONNECTION_TIMEOUT = 20;
+// While offline, do not hammer the broker every second. The delay doubles up
+// to the maximum so a 30-minute outage does not drain the battery.
+const MQTT_RECONNECT_MIN_INTERVAL_MS = 2000;
+const MQTT_RECONNECT_MAX_INTERVAL_MS = 15000;
 
 let netInfoUnsubscribe,
   iceRestartListeners,
   timeout,
   currentState,
   disconnectedSeconds,
-  wip;
+  wip,
+  restartPromise,
+  listenersPromise,
+  lastMqttReconnectAt,
+  mqttReconnectStep;
 const waitConnectionListeners = [];
+
+const isInRoom = () => useInRoomStore.getState().isInRoom === true;
 
 export const initConnectionMonitor = () => {
   logger.debug(NAMESPACE, 'initConnectionMonitor');
@@ -35,6 +49,11 @@ export const initConnectionMonitor = () => {
   netInfoUnsubscribe = null;
   timeout = null;
   disconnectedSeconds = 0;
+  currentState = null;
+  restartPromise = null;
+  listenersPromise = null;
+  lastMqttReconnectAt = 0;
+  mqttReconnectStep = 0;
 
   startTransaction(CONNECTION, 'Connection Monitor', 'connection.monitor');
 
@@ -136,7 +155,20 @@ const isSameNetwork = newState => {
   return hasCommonIp;
 };
 
-const waitConnectionRestart = async () => {
+// Single-flight: several NetInfo events can arrive during one outage (Wi-Fi
+// off, mobile data up, etc.). Concurrent recovery loops share `timeout` and
+// `disconnectedSeconds` and could clear each other's timer, leaving the
+// network-unstable modal and the restart pending forever.
+const waitConnectionRestart = () => {
+  if (!restartPromise) {
+    restartPromise = doWaitConnectionRestart().finally(() => {
+      restartPromise = null;
+    });
+  }
+  return restartPromise;
+};
+
+const doWaitConnectionRestart = async () => {
   const restartSpan = addSpan(
     CONNECTION,
     'connectionMonitor.waitConnectionRestart'
@@ -150,7 +182,7 @@ const waitConnectionRestart = async () => {
   }
 
   try {
-    callListeners();
+    await callListeners();
     finishSpan(restartSpan, 'ok', NAMESPACE);
   } catch (e) {
     logger.error(NAMESPACE, 'Error calling iceRestartListeners', e);
@@ -209,7 +241,7 @@ const onNoNetwork = async () => {
   }
 
   try {
-    useInitsStore.getState().terminateApp();
+    await useInitsStore.getState().terminateApp();
     // terminateApp() always lands on NOT_JOINED; mark this specific teardown as
     // DISCONNECTED so setNetIsOn's reconnect check re-triggers initApp() once
     // network actually comes back (see zustand/inits.js setNetIsOn).
@@ -237,7 +269,7 @@ const monitorNetInfo = async () => {
   }
 
   logger.debug(NAMESPACE, 'monitorNetInfo run timeout', disconnectedSeconds);
-  if (disconnectedSeconds > MAX_CONNECTION_TIMEOUT) {
+  if (disconnectedSeconds > MAX_CONNECTION_TIMEOUT && !isInRoom()) {
     throw new Error('Network disconnected');
   }
   return new Promise(resolve => {
@@ -252,7 +284,7 @@ const monitorMqtt = async () => {
   logger.debug(NAMESPACE, 'monitorMqtt');
   BackgroundTimer.clearTimeout(timeout);
 
-  if (disconnectedSeconds > MAX_CONNECTION_TIMEOUT) {
+  if (disconnectedSeconds > MAX_CONNECTION_TIMEOUT && !isInRoom()) {
     throw new Error('MQTT disconnected');
   }
   disconnectedSeconds++;
@@ -265,6 +297,8 @@ const monitorMqtt = async () => {
 
   logger.debug(NAMESPACE, 'MQTT connected', mqtt.mq.connected);
   if (mqtt.mq.connected) {
+    lastMqttReconnectAt = 0;
+    mqttReconnectStep = 0;
     return true;
   }
   logger.debug(
@@ -276,9 +310,20 @@ const monitorMqtt = async () => {
     logger.debug(NAMESPACE, 'monitorMqtt run timeout', mqtt.mq?.connected);
     timeout = BackgroundTimer.setTimeout(() => {
       logger.debug(NAMESPACE, 'monitorMqtt timeout', mqtt.mq?.connected);
-      if (mqtt.mq.connected) {
+      if (mqtt.mq?.connected) {
         return resolve(true);
       }
+      const now = Date.now();
+      const interval = Math.min(
+        MQTT_RECONNECT_MAX_INTERVAL_MS,
+        MQTT_RECONNECT_MIN_INTERVAL_MS *
+          Math.pow(2, Math.min(3, mqttReconnectStep))
+      );
+      if (now - lastMqttReconnectAt < interval) {
+        return resolve(monitorMqtt());
+      }
+      lastMqttReconnectAt = now;
+      mqttReconnectStep += 1;
       mqttReconnect()
         .catch(e => {
           logger.error(NAMESPACE, 'mqtt reconnect error', e);
@@ -294,6 +339,10 @@ const monitorMqtt = async () => {
 };
 
 const mqttReconnect = async () => {
+  if (!mqtt.mq) {
+    logger.debug(NAMESPACE, 'mqtt not initialized, skipping reconnect');
+    return;
+  }
   if (mqtt.mq.connected) {
     logger.debug(NAMESPACE, 'mqtt already connected, skipping reconnect');
     return true;
@@ -315,15 +364,55 @@ const mqttReconnect = async () => {
 };
 
 const callListeners = async () => {
-  logger.debug(NAMESPACE, 'callListeners', Object.keys(iceRestartListeners));
-  for (const key in iceRestartListeners) {
-    try {
-      logger.debug(NAMESPACE, 'calling listener', key);
-      iceRestartListeners[key]();
-    } catch (error) {
-      logger.error(NAMESPACE, 'Error in listener', key, error);
-    }
+  // Several triggers can ask for an ICE restart at the same time (NetInfo
+  // change plus MQTT reconnect). Two parallel SDP exchanges on one peer
+  // connection can break signaling, so share one run.
+  if (listenersPromise) {
+    logger.debug(NAMESPACE, 'callListeners already running, waiting');
+    return listenersPromise;
   }
+  logger.debug(NAMESPACE, 'callListeners', Object.keys(iceRestartListeners));
+  listenersPromise = (async () => {
+    for (const key in iceRestartListeners) {
+      try {
+        logger.debug(NAMESPACE, 'calling listener', key);
+        await iceRestartListeners[key]();
+      } catch (error) {
+        logger.error(NAMESPACE, 'Error in listener', key, error);
+      }
+    }
+  })().finally(() => {
+    listenersPromise = null;
+  });
+  return listenersPromise;
+};
+
+// Called when MQTT reconnects after a drop (VPN switch, Wi-Fi <-> mobile,
+// long outage). The IP that the old ICE candidates use may be gone, so every
+// active peer connection gets a fresh ICE restart even when NetInfo reported
+// no network change.
+export const notifyConnectionRestored = async () => {
+  if (!iceRestartListeners) return;
+  if (Object.keys(iceRestartListeners).length === 0) return;
+  logger.info(NAMESPACE, 'notifyConnectionRestored, restarting ICE');
+  try {
+    await callListeners();
+  } catch (e) {
+    logger.error(NAMESPACE, 'Error in notifyConnectionRestored', e);
+  }
+};
+
+// Called when MQTT reconnects on its own (no NetInfo change). Without this,
+// waitConnection() callers hang forever even though the client is connected.
+export const notifyMqttConnected = () => {
+  if (waitConnectionListeners.length === 0) return;
+  logger.debug(
+    NAMESPACE,
+    'notifyMqttConnected',
+    waitConnectionListeners.length
+  );
+  const listeners = waitConnectionListeners.splice(0, waitConnectionListeners.length);
+  listeners.forEach(listener => listener(true));
 };
 
 export const waitConnection = async () => {
@@ -397,6 +486,8 @@ export const removeConnectionMonitor = () => {
   }
   BackgroundTimer.clearTimeout(timeout);
   timeout = null;
+  restartPromise = null;
+  listenersPromise = null;
 };
 
 const isNetConnected = (state = currentState) => {

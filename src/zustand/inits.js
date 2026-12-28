@@ -33,6 +33,15 @@ export const AppInitStates = {
 let subscription = null;
 let playerActionSubscription = null;
 let systemEventSubscription = null;
+// Exit started when a phone call begins. ON_END_CALL waits for it, otherwise a
+// short call would end while the room is still being closed and the app would
+// not rejoin at all.
+let callExitPromise = null;
+// Generation of the current initApp() run. terminateApp() bumps it to cancel
+// an in-flight init, and initApp waits for a pending teardown to finish so the
+// new MQTT client is never built on top of a dying one.
+let initGeneration = 0;
+let terminatePromise = null;
 
 export const useInitsStore = create((set, get) => ({
   permReady: false,
@@ -65,25 +74,42 @@ export const useInitsStore = create((set, get) => ({
     if ((get().appInitState === AppInitStates.READY) || get().wip) return;
 
     set({ wip: true });
+    const generation = ++initGeneration;
 
     const { width, height } = Dimensions.get('window');
     get().setIsPortrait(height > width);
 
     try {
+      if (terminatePromise) {
+        try {
+          await terminatePromise;
+        } catch (e) {
+          logger.debug(NAMESPACE, 'initApp awaiting terminateApp error', e);
+        }
+      }
+      if (generation !== initGeneration) return;
+
       logger.debug(NAMESPACE, 'startForeground');
       await GxyUIStateBridge.startForeground();
+      if (generation !== initGeneration) return;
       logger.debug(NAMESPACE, 'startForeground done');
       logger.debug(NAMESPACE, 'activatePip');
       await GxyUIStateBridge.activatePip();
+      if (generation !== initGeneration) return;
       logger.debug(NAMESPACE, 'init settings from storage');
       await get().settingsFromStorage();
+      if (generation !== initGeneration) return;
       logger.debug(NAMESPACE, 'initServices');
       await get().initServices();
+      if (generation !== initGeneration) return;
       logger.debug(NAMESPACE, 'initAudioDevices');
       await useAudioDevicesStore.getState().initAudioDevices();
+      if (generation !== initGeneration) return;
       logger.debug(NAMESPACE, 'myInit');
       await useMyStreamStore.getState().myInit();
+      if (generation !== initGeneration) return;
       await get().initMQTT();
+      if (generation !== initGeneration) return;
 
       logger.debug(NAMESPACE, 'init done');
       get().setAppInitState(AppInitStates.READY);
@@ -91,21 +117,37 @@ export const useInitsStore = create((set, get) => ({
       logger.debug(NAMESPACE, 'fetchRooms');
       useRoomStore.getState().fetchRooms();
     } catch (error) {
-      get().setAppInitState(AppInitStates.NOT_JOINED);
+      if (generation === initGeneration) {
+        get().setAppInitState(AppInitStates.NOT_JOINED);
+      }
       logger.error(NAMESPACE, 'Error initializing app', error);
     }
   },
 
-  terminateApp: () => {
-    logger.debug(NAMESPACE, 'terminateApp', get().appInitState);
-    if (!(get().appInitState === AppInitStates.READY) || get().wip) return;
+  terminateApp: async () => {
+    logger.debug(NAMESPACE, 'terminateApp', get().appInitState, get().wip);
+    if (get().appInitState !== AppInitStates.READY && !get().wip) return;
 
-    get().terminateServices();
-    useAudioDevicesStore.getState().abortAudioDevices();
-    GxyUIStateBridge.stopForeground();
-    useMyStreamStore.getState().myAbort();
-    get().abortMqtt();
-    useShidurStore.getState().clearPrefetchedSrvServer();
+    // Cancel a running initApp() and let any concurrent initApp() wait for
+    // this teardown (notably abortMqtt) to finish before re-initializing.
+    initGeneration++;
+    const work = (async () => {
+      get().terminateServices();
+      useAudioDevicesStore.getState().abortAudioDevices();
+      GxyUIStateBridge.stopForeground();
+      useMyStreamStore.getState().myAbort();
+      await get().abortMqtt();
+      useShidurStore.getState().clearPrefetchedSrvServer();
+    })();
+    const pending = work.finally(() => {
+      if (terminatePromise === pending) terminatePromise = null;
+    });
+    terminatePromise = pending;
+    try {
+      await pending;
+    } catch (e) {
+      logger.debug(NAMESPACE, 'terminateApp error', e);
+    }
     get().setAppInitState(AppInitStates.NOT_JOINED);
     logger.debug(NAMESPACE, 'terminateApp setAppInitState');
   },
@@ -233,11 +275,19 @@ export const useInitsStore = create((set, get) => ({
           logger.debug(NAMESPACE, 'Processing ON_START_CALL');
           _isPlay = useShidurStore.getState().isPlay;
           logger.debug(NAMESPACE, 'ON_START_CALL exitRoom');
-          useInRoomStore.getState().exitRoom('phone-call');
+          callExitPromise = useInRoomStore.getState().exitRoom('phone-call');
           logger.debug(NAMESPACE, 'ON_START_CALL processing completed');
         } else if (data.state === 'ON_END_CALL') {
           logger.debug(NAMESPACE, 'Processing ON_END_CALL');
-          useInRoomStore.getState().safeJoinRoom(_isPlay);
+          if (callExitPromise) {
+            try {
+              await callExitPromise;
+            } catch (e) {
+              logger.error(NAMESPACE, 'Error waiting for call exit', e);
+            }
+            callExitPromise = null;
+          }
+          await useInRoomStore.getState().safeJoinRoom(_isPlay);
           logger.debug(NAMESPACE, 'ON_END_CALL processing completed');
         } else {
           logger.debug(NAMESPACE, 'Unhandled call state:', data.state);

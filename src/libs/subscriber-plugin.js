@@ -1,4 +1,5 @@
 import { RTCPeerConnection, RTCSessionDescription } from 'react-native-webrtc';
+import BackgroundTimer from '../services/BackgroundTimer';
 import { getEnvValue } from '../services/env';
 import logger from '../services/logger';
 import { randomString } from '../tools';
@@ -16,6 +17,10 @@ import {
 } from './sentry/sentryHelper';
 
 const NAMESPACE = 'SubscriberPlugin';
+// Wait a bit before reacting to 'disconnected' (it often recovers by itself),
+// and check after an ICE restart that media really reconnected.
+const ICE_RECOVERY_DELAY_MS = 3000;
+const ICE_VERIFY_DELAY_MS = 8000;
 
 export class SubscriberPlugin {
   constructor() {
@@ -27,6 +32,8 @@ export class SubscriberPlugin {
     this.onTrack = null;
     this.onUpdate = null;
     this.isDestroyed = false;
+    this.recoverTimer = null;
+    this.verifyTimer = null;
     this.pc = new RTCPeerConnection({
       iceServers: [{ urls: getEnvValue('STUN_SRV_GXY') }],
     });
@@ -174,13 +181,64 @@ export class SubscriberPlugin {
       logger.info(NAMESPACE, 'configure successful');
     } catch (error) {
       logger.error(NAMESPACE, 'configure failed', error);
+      throw error;
     }
-    const { json } = param;
+    const { json } = param || {};
     if (json?.jsep) {
       logger.debug(NAMESPACE, 'Got jsep: ', json.jsep);
-      this.handleJsep(json.jsep);
+      await this.handleJsep(json.jsep);
     }
     return param;
+  };
+
+  scheduleIceRecovery = (reason = 'ice-state') => {
+    if (this.isDestroyed || this.recoverTimer) return;
+    logger.info(NAMESPACE, 'Scheduling ICE recovery', reason);
+    this.recoverTimer = BackgroundTimer.setTimeout(() => {
+      this.recoverTimer = null;
+      if (this.isDestroyed || !this.pc) return;
+      const iceState = this.pc.iceConnectionState;
+      const connState = this.pc.connectionState;
+      if (
+        iceState === 'connected' ||
+        iceState === 'completed' ||
+        connState === 'connected'
+      ) {
+        return;
+      }
+      this.iceRestart();
+    }, ICE_RECOVERY_DELAY_MS);
+  };
+
+  clearRecoveryTimers = () => {
+    if (this.recoverTimer) {
+      BackgroundTimer.clearTimeout(this.recoverTimer);
+      this.recoverTimer = null;
+    }
+    if (this.verifyTimer) {
+      BackgroundTimer.clearTimeout(this.verifyTimer);
+      this.verifyTimer = null;
+    }
+  };
+
+  verifyIceAfterRestart = () => {
+    if (this.verifyTimer) {
+      BackgroundTimer.clearTimeout(this.verifyTimer);
+    }
+    this.verifyTimer = BackgroundTimer.setTimeout(() => {
+      this.verifyTimer = null;
+      if (this.isDestroyed || !this.pc) return;
+      const iceState = this.pc.iceConnectionState;
+      if (
+        iceState === 'failed' ||
+        iceState === 'disconnected' ||
+        iceState === 'closed'
+      ) {
+        logger.warn(NAMESPACE, 'ICE did not recover, restarting feeds', iceState);
+        this.detach();
+        useFeedsStore.getState().restartFeeds();
+      }
+    }, ICE_VERIFY_DELAY_MS);
   };
 
   iceRestart = async () => {
@@ -222,6 +280,7 @@ export class SubscriberPlugin {
       await this.configure();
       logger.info(NAMESPACE, 'ICE restart completed successfully');
       finishSpan(iceRestartSpan, 'ok', NAMESPACE);
+      this.verifyIceAfterRestart();
     } catch (error) {
       // Handle "Already in room" or similar Janus errors (460, 436, 424, etc.)
       const errorCode = error?.data?.error_code;
@@ -306,7 +365,9 @@ export class SubscriberPlugin {
         };
       }
       if (candidate) {
-        return this.transaction('trickle', { candidate });
+        return this.transaction('trickle', { candidate }).catch(error =>
+          logger.debug(NAMESPACE, 'trickle error', error?.message)
+        );
       }
     });
 
@@ -332,6 +393,24 @@ export class SubscriberPlugin {
       if (this.isDestroyed) return;
       const iceState = this.pc?.iceConnectionState;
       logger.info(NAMESPACE, 'ICE connection state changed:', iceState);
+      if (iceState === 'connected' || iceState === 'completed') {
+        if (this.recoverTimer) {
+          BackgroundTimer.clearTimeout(this.recoverTimer);
+          this.recoverTimer = null;
+        }
+        if (this.verifyTimer) {
+          BackgroundTimer.clearTimeout(this.verifyTimer);
+          this.verifyTimer = null;
+        }
+      } else if (
+        iceState === 'failed' ||
+        iceState === 'disconnected' ||
+        iceState === 'closed'
+      ) {
+        // No NetInfo event is needed for this: media can die while the network
+        // interface stays up. Recover without waiting for a user action.
+        this.scheduleIceRecovery(`ice-${iceState}`);
+      }
     });
   };
 
@@ -381,6 +460,7 @@ export class SubscriberPlugin {
 
   iceFailed = () => {
     addFinishSpan(CONNECTION, 'subscriber.iceFailed', { NAMESPACE });
+    this.scheduleIceRecovery('janus-ice-failed');
   };
 
   hangup = reason => {
@@ -423,6 +503,7 @@ export class SubscriberPlugin {
 
     addFinishSpan(CONNECTION, 'subscriber.detach', { NAMESPACE });
     this.isDestroyed = true;
+    this.clearRecoveryTimers();
 
     if (this.pc) {
       this.pc.getTransceivers().forEach(transceiver => {

@@ -10,9 +10,9 @@
     "test": "jest",
     "lint": "eslint .",
     "clean": "bash scripts/clean.sh",
-    "bundle:android": "mkdir -p android/app/src/main/assets && react-native bundle --platform android --dev false --entry-file index.js --bundle-output android/app/src/main/assets/index.android.bundle --assets-dest android/app/build/intermediates/res/merged/release/ --sourcemap-output android/app/src/main/assets/index.android.bundle.map",
+    "bundle:android": "node -e \"require('fs').mkdirSync('android/app/src/main/assets',{recursive:true}); require('fs').mkdirSync('android/app/build/intermediates/res/merged/release',{recursive:true})\" && react-native bundle --platform android --dev false --entry-file index.js --bundle-output android/app/src/main/assets/index.android.bundle --assets-dest android/app/build/intermediates/res/merged/release/ --sourcemap-output android/app/src/main/assets/index.android.bundle.map",
     "bundle:ios": "mkdir -p ios/main/assets && react-native bundle --platform ios --dev false --entry-file index.js --bundle-output ios/main.jsbundle --assets-dest ios/main/assets/ --sourcemap-output ios/main.jsbundle.map",
-    "release:android": "cd android && ./gradlew clean && cd .. && yarn bundle:android && cd android && ./gradlew bundleRelease",
+    "release:android": "cd android && gradlew.bat clean && cd .. && npm run bundle:android && cd android && gradlew.bat assembleRelease",
     "release:ios": "yarn bundle:ios && yarn sentry:ios",
     "archive:ios": "yarn release:ios && cd ios && xcodebuild -workspace GalaxyRN.xcworkspace -scheme 'GalaxyRN Release' -configuration Release -destination 'generic/platform=iOS' -archivePath build/GalaxyRN.xcarchive archive | xcpretty || xcodebuild -workspace GalaxyRN.xcworkspace -scheme 'GalaxyRN Release' -configuration Release -destination 'generic/platform=iOS' -archivePath build/GalaxyRN.xcarchive archive",
     "sentry:android": "npx -y dotenv -e .env -- sh -c 'sentry-cli sourcemaps inject --org \"$SENTRY_ORG\" --project \"$SENTRY_PROJECT\" --release \"GalaxyRN@$npm_package_version\" ./android/app/src/main/assets/index.android.bundle ./android/app/src/main/assets/index.android.bundle.map && sentry-cli sourcemaps upload --org \"$SENTRY_ORG\" --project \"$SENTRY_PROJECT\" --release \"GalaxyRN@$npm_package_version\" --dist android ./android/app/src/main/assets/index.android.bundle ./android/app/src/main/assets/index.android.bundle.map'",
@@ -90,6 +90,7 @@
   "resolutions": {
     "mqtt@5.15.2": "patch:mqtt@patch%3Amqtt@patch%253Amqtt@patch%25253Amqtt@npm%2525253A5.15.2%252523./.yarn/patches/mqtt-npm-5.15.2-fa2e7423b4.patch%25253A%25253Aversion=5.15.2&hash=e1ca10&locator=GalaxyRN%25252540workspace%2525253A.%2523./.yarn/patches/mqtt-patch-98942b041a.patch%253A%253Aversion=5.15.2&hash=b210fb&locator=GalaxyRN%252540workspace%25253A.%23./.yarn/patches/mqtt-patch-6ac70a4a94.patch%3A%3Aversion=5.15.2&hash=b1ed9c&locator=GalaxyRN%2540workspace%253A.#./.yarn/patches/mqtt-patch-0ffa6eed68.patch",
     "qs@npm:~6.15.1": "^6.16.0",
-    "fast-xml-parser@npm:^4.4.1": "^5.7.0"
+    "fast-xml-parser@npm:^4.4.1": "^5.7.0",
+    "whatwg-fetch@npm:^3.0.0": "patch:whatwg-fetch@npm%3A3.6.20#~/.yarn/patches/whatwg-fetch-npm-3.6.20-a6f79b98c4.patch"
   }
 }

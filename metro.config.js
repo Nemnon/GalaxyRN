@@ -11,7 +11,7 @@ const config = {
     port: 8081,
   },
   // Improve watchman performance
-  watchFolders: [__dirname],
+  //watchFolders: [__dirname],
   resolver: {
     // Add any custom resolver settings if needed
     sourceExts: ['js', 'jsx', 'ts', 'tsx', 'json'],

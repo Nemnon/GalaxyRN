@@ -3,6 +3,7 @@ import {
   RTCPeerConnection,
   RTCSessionDescription,
 } from 'react-native-webrtc';
+import BackgroundTimer from '../services/BackgroundTimer';
 import { getEnvValue } from '../services/env';
 import logger from '../services/logger';
 import { randomString } from '../tools';
@@ -20,6 +21,8 @@ import {
 } from './sentry/sentryHelper';
 
 const NAMESPACE = 'StreamingPlugin';
+const ICE_RECOVERY_DELAY_MS = 3000;
+const ICE_VERIFY_DELAY_MS = 8000;
 
 export class StreamingPlugin {
   constructor() {
@@ -31,6 +34,8 @@ export class StreamingPlugin {
     this.onStatus = null;
     this.pluginName = 'janus.plugin.streaming';
     this.isDestroyed = false;
+    this.recoverTimer = null;
+    this.verifyTimer = null;
     this.pc = new RTCPeerConnection({
       iceServers: [{ urls: getEnvValue('STUN_SRV_GXY') }],
     });
@@ -102,7 +107,9 @@ export class StreamingPlugin {
         }
 
         if (candidate) {
-          return this.transaction('trickle', { candidate });
+          return this.transaction('trickle', { candidate }).catch(error =>
+            logger.debug(NAMESPACE, 'trickle error', error?.message)
+          );
         }
       } catch (e) {
         logger.error(NAMESPACE, 'ICE candidate error', e);
@@ -113,7 +120,75 @@ export class StreamingPlugin {
       if (this.isDestroyed) return;
       const iceState = this.pc?.iceConnectionState;
       addFinishSpan(CONNECTION, 'streaming.iceState', { iceState, NAMESPACE });
+      if (iceState === 'connected' || iceState === 'completed') {
+        if (this.recoverTimer) {
+          BackgroundTimer.clearTimeout(this.recoverTimer);
+          this.recoverTimer = null;
+        }
+        if (this.verifyTimer) {
+          BackgroundTimer.clearTimeout(this.verifyTimer);
+          this.verifyTimer = null;
+        }
+      } else if (
+        iceState === 'failed' ||
+        iceState === 'disconnected' ||
+        iceState === 'closed'
+      ) {
+        // Broadcast audio/video can die while the network interface stays up
+        // (no NetInfo event). Recover the stream by itself.
+        this.scheduleIceRecovery(`ice-${iceState}`);
+      }
     });
+  };
+
+  scheduleIceRecovery = (reason = 'ice-state') => {
+    if (this.isDestroyed || this.recoverTimer) return;
+    logger.info(NAMESPACE, 'Scheduling ICE recovery', reason);
+    this.recoverTimer = BackgroundTimer.setTimeout(() => {
+      this.recoverTimer = null;
+      if (this.isDestroyed || !this.pc) return;
+      const iceState = this.pc.iceConnectionState;
+      const connState = this.pc.connectionState;
+      if (
+        iceState === 'connected' ||
+        iceState === 'completed' ||
+        connState === 'connected'
+      ) {
+        return;
+      }
+      this.iceRestart();
+    }, ICE_RECOVERY_DELAY_MS);
+  };
+
+  clearRecoveryTimers = () => {
+    if (this.recoverTimer) {
+      BackgroundTimer.clearTimeout(this.recoverTimer);
+      this.recoverTimer = null;
+    }
+    if (this.verifyTimer) {
+      BackgroundTimer.clearTimeout(this.verifyTimer);
+      this.verifyTimer = null;
+    }
+  };
+
+  verifyIceAfterRestart = () => {
+    if (this.verifyTimer) {
+      BackgroundTimer.clearTimeout(this.verifyTimer);
+    }
+    this.verifyTimer = BackgroundTimer.setTimeout(() => {
+      this.verifyTimer = null;
+      if (this.isDestroyed || !this.pc) return;
+      const iceState = this.pc.iceConnectionState;
+      if (
+        iceState === 'failed' ||
+        iceState === 'disconnected' ||
+        iceState === 'closed'
+      ) {
+        logger.warn(NAMESPACE, 'ICE did not recover, restarting shidur', iceState);
+        this.detach();
+        useShidurStore.getState().restartShidur();
+      }
+    }, ICE_VERIFY_DELAY_MS);
   };
 
   transaction = async (message, additionalFields, replyType) => {
@@ -230,9 +305,12 @@ export class StreamingPlugin {
         await this.sdpExchange(json.jsep);
         logger.info(NAMESPACE, 'ICE restart completed successfully');
         finishSpan(iceRestartSpan, 'ok', NAMESPACE);
+        this.verifyIceAfterRestart();
       } else {
         logger.warn(NAMESPACE, 'ICE restart: No JSEP in response');
         finishSpan(iceRestartSpan, 'no_jsep', NAMESPACE);
+        this.detach();
+        useShidurStore.getState().restartShidur();
       }
 
       return result;
@@ -390,6 +468,11 @@ export class StreamingPlugin {
     addFinishSpan(CONNECTION, 'streaming.mediaState', { media, on, NAMESPACE });
   };
 
+  iceFailed = () => {
+    addFinishSpan(CONNECTION, 'streaming.iceFailed', { NAMESPACE });
+    this.scheduleIceRecovery('janus-ice-failed');
+  };
+
   detach = () => {
     if (this.isDestroyed) {
       return;
@@ -398,6 +481,7 @@ export class StreamingPlugin {
     const detachSpan = addSpan(CONNECTION, 'streaming.detach', { NAMESPACE });
     logger.debug(NAMESPACE, 'Detach called');
     this.isDestroyed = true;
+    this.clearRecoveryTimers();
 
     if (this.pc) {
       try {

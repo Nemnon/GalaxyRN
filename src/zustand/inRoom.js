@@ -3,7 +3,7 @@ import { create } from 'zustand';
 import mqtt from '../libs/mqtt';
 import AudioBridge from '../services/AudioBridge';
 import logger from '../services/logger';
-import { rejectTimeoutPromise } from '../tools';
+import { rejectTimeoutPromise, sleep } from '../tools';
 
 import { STORAGE_KEYS } from '../constants';
 import { NO_VIDEO_OPTION_VALUE } from '../consts';
@@ -36,6 +36,9 @@ const WAIT_CONNECTION_TIMEOUT_MS = 15000;
 let attempts = 0;
 let restartWIP = false;
 let exitWIP = false;
+// Incremented on every completed exitRoom. A background join retry stops when
+// the room is left for real.
+let roomExitCount = 0;
 // Shidur video chosen before going to background, so it can be restored on
 // foreground even when the user stays in audio mode (picked video manually).
 let videoBeforeBackground = null;
@@ -180,8 +183,10 @@ export const useInRoomStore = create((set, get) => ({
 
     finishTransaction(ROOM_SESSION, 'ok', NAMESPACE);
 
+    attempts = 0;
     exitWIP = false;
     set({ isInRoom: false });
+    roomExitCount += 1;
     useSettingsStore.setState({ isPIPMode: false });
     GxyUIStateBridge.updateUIState();
   },
@@ -238,12 +243,28 @@ export const useInRoomStore = create((set, get) => ({
     const _isPlay = useShidurStore.getState().isPlay;
     try {
       await get().exitRoom('restart');
-      await get().joinRoom(_isPlay);
-    } catch (error) {
-      await get().exitRoom('restart-error');
-      logger.error(NAMESPACE, 'Error restarting room', error);
+      const exitMark = roomExitCount;
+      let failures = 0;
+      // A mobile network can be gone for a long time. Keep trying to get back
+      // into the room until it works or until the room is left for real.
+      while (exitMark === roomExitCount) {
+        try {
+          // This is one automatic recovery sequence, not the user tapping the
+          // Join button again and again.
+          attempts = 0;
+          await rejectTimeoutPromise(get().joinRoom(_isPlay), 45000);
+          return;
+        } catch (error) {
+          failures++;
+          logger.error(NAMESPACE, 'Error restarting room', error, failures);
+          await sleep(
+            Math.min(30000, 3000 * Math.pow(2, Math.min(3, failures)))
+          );
+        }
+      }
+    } finally {
+      restartWIP = false;
     }
-    restartWIP = false;
   },
 
   enterBackground: async () => {

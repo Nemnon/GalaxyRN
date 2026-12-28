@@ -19,6 +19,15 @@ import {
 const NAMESPACE = 'JanusMqtt';
 const KEEPALIVE_TIMEOUT_MS = 5 * 1000;
 const KEEPALIVE_FAILURES_TO_REPORT = 3;
+// A Janus request/response transaction (join, attach, configure, watch...)
+// must never stay pending forever: a lost MQTT message or a dead Janus session
+// used to hang the whole join/restart pipeline (and its WIP locks) for good.
+const TRANSACTION_TIMEOUT_MS = 10 * 1000;
+
+// Which JanusMqtt instance currently owns the MQTT topics of a given server.
+// A timed-out destroy() of an old instance can finish after a new instance has
+// already subscribed to the same topics; it must not unsubscribe them.
+const activeBySrv = new Map();
 
 export class JanusMqtt {
   constructor(user, srv) {
@@ -72,6 +81,7 @@ export class JanusMqtt {
       throw error;
     }
 
+    activeBySrv.set(this.srv, this);
     logger.debug(NAMESPACE, 'init this.srv', this.srv);
     mqtt.mq.on(this.srv, this.onMessage);
 
@@ -258,12 +268,12 @@ export class JanusMqtt {
   transaction = async (type, payload, replyType = 'ack') => {
     if (!type) {
       logger.error(NAMESPACE, 'Missing transaction type');
-      return;
+      throw new Error('Missing transaction type');
     }
 
     if (!(await waitConnection())) {
       logger.warn(NAMESPACE, 'Connection unavailable in transaction');
-      return;
+      throw new Error('Connection unavailable');
     }
 
     logger.debug(NAMESPACE, 'transaction', type, payload, replyType);
@@ -275,6 +285,7 @@ export class JanusMqtt {
           status: 'not_connected',
           NAMESPACE,
         });
+        reject(new Error('Janus is not connected'));
         return;
       }
 
@@ -291,16 +302,27 @@ export class JanusMqtt {
           useUserStore.getState().sendGxydbState();
         }
 
-        this.transactions[request.transaction] = {
+        let timer = null;
+        const entry = {
           resolve: result => {
+            if (timer) BackgroundTimer.clearTimeout(timer);
             resolve(result);
           },
           reject: error => {
+            if (timer) BackgroundTimer.clearTimeout(timer);
             reject(error);
           },
           replyType,
           request,
         };
+        this.transactions[request.transaction] = entry;
+
+        timer = BackgroundTimer.setTimeout(() => {
+          if (this.transactions[request.transaction] !== entry) return;
+          delete this.transactions[request.transaction];
+          logger.warn(NAMESPACE, 'transaction timeout', type, transactionId);
+          reject(new Error(`Janus transaction timeout: ${type}`));
+        }, TRANSACTION_TIMEOUT_MS);
 
         logger.debug(
           NAMESPACE,
@@ -308,12 +330,26 @@ export class JanusMqtt {
           Object.keys(this.transactions)
         );
 
-        mqtt.send(
-          JSON.stringify(request),
-          false,
-          this.txTopic,
-          this.rxTopic + '/' + this.user.id
-        );
+        Promise.resolve(
+          mqtt.send(
+            JSON.stringify(request),
+            false,
+            this.txTopic,
+            this.rxTopic + '/' + this.user.id
+          )
+        )
+          .then(result => {
+            if (result === undefined && this.transactions[transactionId] === entry) {
+              delete this.transactions[transactionId];
+              entry.reject(new Error(`Failed to send Janus transaction: ${type}`));
+            }
+          })
+          .catch(error => {
+            if (this.transactions[transactionId] === entry) {
+              delete this.transactions[transactionId];
+              entry.reject(error || new Error('Failed to send Janus transaction'));
+            }
+          });
       } catch (error) {
         logger.error(
           NAMESPACE,
@@ -345,12 +381,27 @@ export class JanusMqtt {
       // A single missed keepalive is routine on mobile networks — only report
       // to Sentry (logger.error) once several in a row have failed.
       this.keepAliveFailures = (this.keepAliveFailures || 0) + 1;
-      if (this.keepAliveFailures === KEEPALIVE_FAILURES_TO_REPORT) {
-        logger.error(
-          NAMESPACE,
-          `keepAlive error x${this.keepAliveFailures}`,
-          err
-        );
+      if (this.keepAliveFailures >= KEEPALIVE_FAILURES_TO_REPORT) {
+        if (this.keepAliveFailures === KEEPALIVE_FAILURES_TO_REPORT) {
+          logger.error(
+            NAMESPACE,
+            `keepAlive error x${this.keepAliveFailures}`,
+            err
+          );
+          // Several missed keepalives in a row mean the Janus session is dead
+          // (e.g. MQTT looks connected but the session expired). Recover it:
+          // otherwise audio stays silent until the app is killed.
+          if (this.isConnected) {
+            this._onOffline();
+          }
+        } else {
+          logger.warn(
+            NAMESPACE,
+            'keepAlive error',
+            this.keepAliveFailures,
+            err?.message
+          );
+        }
       } else {
         logger.warn(
           NAMESPACE,
@@ -401,28 +452,44 @@ export class JanusMqtt {
   _cleanupTransactions = () => {
     logger.debug(NAMESPACE, '_cleanupTransactions');
     this.clearKeepAliveTimer();
+    const pending = Object.values(this.transactions || {});
     this.transactions = {};
     this.sessionId = null;
     this.isConnected = false;
+    pending.forEach(transaction => {
+      try {
+        transaction?.reject && transaction.reject(new Error('Janus session closed'));
+      } catch (e) {
+        logger.debug(NAMESPACE, '_cleanupTransactions reject error', e);
+      }
+    });
   };
 
   _cleanupMqtt = async () => {
     logger.debug(NAMESPACE, '_cleanupMqtt');
-    try {
-      await Promise.all([
-        mqtt.exit(this.rxTopic + '/' + this.user.id),
-        mqtt.exit(this.rxTopic),
-        mqtt.exit(this.stTopic),
-      ]);
-      logger.debug(NAMESPACE, '_cleanupMqtt mqtt topics exited');
-    } catch (e) {
-      logger.error(NAMESPACE, 'Error exiting MQTT topics:', e);
+    const isOwner = activeBySrv.get(this.srv) === this;
+    if (isOwner) {
+      activeBySrv.delete(this.srv);
+      try {
+        await Promise.all([
+          mqtt.exit(this.rxTopic + '/' + this.user.id),
+          mqtt.exit(this.rxTopic),
+          mqtt.exit(this.stTopic),
+        ]);
+        logger.debug(NAMESPACE, '_cleanupMqtt mqtt topics exited');
+      } catch (e) {
+        logger.error(NAMESPACE, 'Error exiting MQTT topics:', e);
+      }
+    } else {
+      logger.debug(NAMESPACE, '_cleanupMqtt skipped unsubscribing, not owner');
     }
 
     try {
-      mqtt.mq.removeListener(this.srv, this.onMessage);
-      if (this.sessionId)
-        mqtt.mq.removeListener(this.sessionId, this.onMessage);
+      if (mqtt.mq) {
+        mqtt.mq.removeListener(this.srv, this.onMessage);
+        if (this.sessionId)
+          mqtt.mq.removeListener(this.sessionId, this.onMessage);
+      }
     } catch (e) {
       logger.error(NAMESPACE, 'Error removing MQTT listeners:', e);
     }
@@ -541,8 +608,7 @@ export class JanusMqtt {
         finishSpan(iceFailedSpan, 'no_plugin_handle', NAMESPACE);
         return;
       }
-      //TODO: Add iceFailed to plugin handle
-      // pluginHandle.iceFailed && pluginHandle.iceFailed();
+      pluginHandle.iceFailed && pluginHandle.iceFailed();
       finishSpan(iceFailedSpan, 'ok', NAMESPACE);
       return;
     }
@@ -764,8 +830,30 @@ export class JanusMqtt {
         mqtt.mq.removeListener(this.sessionId, this.onMessage);
         mqtt.mq.on(this.sessionId, this.onMessage);
       }
+      activeBySrv.set(this.srv, this);
     } catch (e) {
       logger.error(NAMESPACE, 'Error re-adding MQTT listeners:', e);
+    }
+
+    // The MQTT link is back, but the Janus session may have expired while we
+    // were offline (long outage, VPN switch). Check it right away instead of
+    // waiting for several missed keepalives and for media to die first.
+    try {
+      await rejectTimeoutPromise(
+        this.transaction('keepalive', null, 'ack'),
+        KEEPALIVE_TIMEOUT_MS
+      );
+      this.keepAliveFailures = 0;
+      logger.debug(NAMESPACE, 'reconnectMqtt session is alive');
+    } catch (e) {
+      logger.warn(
+        NAMESPACE,
+        'reconnectMqtt: Janus session is dead, restarting',
+        e?.message || e
+      );
+      if (this.isConnected) {
+        this._onOffline();
+      }
     }
   }
 }

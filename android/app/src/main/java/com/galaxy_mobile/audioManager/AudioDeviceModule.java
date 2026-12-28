@@ -4,6 +4,8 @@ import android.content.Context;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import com.galaxy_mobile.logger.GxyLogger;
 import androidx.annotation.Nullable;
 
@@ -31,6 +33,16 @@ public class AudioDeviceModule extends NativeAudioDeviceModuleSpec implements Pe
     private AudioDeviceManager audioDeviceManager = null;
     private AudioFocusManager audioFocusManager = null;
     private String prevGroupType = "";
+    // Group that was in use before (headset / Bluetooth / explicit user choice).
+    // Kept across room exits and phone calls so the sound comes back to the
+    // same device once it is available again.
+    private String preferredGroupType = "";
+    private boolean audioActive = false;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    // Right after a phone call the system is still releasing call audio and
+    // the Bluetooth SCO link needs time to come back.
+    private static final int[] DEVICE_REAPPLY_DELAYS_MS = { 400, 1200, 2500 };
+    private Runnable reapplyRunnable = null;
 
     public AudioDeviceModule(ReactApplicationContext reactContext) {
         super(reactContext);
@@ -58,6 +70,10 @@ public class AudioDeviceModule extends NativeAudioDeviceModuleSpec implements Pe
     }
 
     public void cleanup() {
+        audioActive = false;
+        if (reapplyRunnable != null) {
+            mainHandler.removeCallbacks(reapplyRunnable);
+        }
         try {
             audioDeviceManager.cleanup();
             audioFocusManager.cleanup();
@@ -72,14 +88,19 @@ public class AudioDeviceModule extends NativeAudioDeviceModuleSpec implements Pe
     @DoNotStrip
     public void requestAudioFocus() {
         GxyLogger.d(TAG, "requestAudioFocus()");
+        audioActive = true;
         try {
             if (audioFocusManager != null) {
                 audioFocusManager.requestAudioFocus();
             }
-            processAudioDevices(null, false);
+            processAudioDevices(null, false, true);
         } catch (Exception e) {
             GxyLogger.e(TAG, "Error requesting audio focus: " + e.getMessage(), e);
         }
+        // Re-apply the device selection a few times: after a phone call the
+        // Bluetooth headset is often not ready for audio right away and the
+        // first selection lands on the phone speaker.
+        scheduleDeviceReapply();
     }
 
     @Override
@@ -87,12 +108,48 @@ public class AudioDeviceModule extends NativeAudioDeviceModuleSpec implements Pe
     @DoNotStrip
     public void abandonAudioFocus() {
         GxyLogger.d(TAG, "abandonAudioFocus()");
+        audioActive = false;
+        if (reapplyRunnable != null) {
+            mainHandler.removeCallbacks(reapplyRunnable);
+        }
         try {
             if (audioFocusManager != null) {
                 audioFocusManager.abandonAudioFocus();
             }
         } catch (Exception e) {
             GxyLogger.e(TAG, "Error abandoning audio focus: " + e.getMessage(), e);
+        }
+        // Release our communication device request so a phone call (or any
+        // other app) is not affected by our routing.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                AudioManager audioManager = getAudioManager();
+                if (audioManager != null) {
+                    audioManager.clearCommunicationDevice();
+                    GxyLogger.d(TAG, "clearCommunicationDevice() done");
+                }
+            } catch (Exception e) {
+                GxyLogger.e(TAG, "Error clearing communication device: " + e.getMessage(), e);
+            }
+        }
+    }
+
+    private void scheduleDeviceReapply() {
+        if (!audioActive) {
+            return;
+        }
+        if (reapplyRunnable == null) {
+            reapplyRunnable = () -> {
+                if (!audioActive) {
+                    return;
+                }
+                GxyLogger.d(TAG, "reapplyAudioDevice()");
+                processAudioDevices(null, false, true);
+            };
+        }
+        mainHandler.removeCallbacks(reapplyRunnable);
+        for (int delay : DEVICE_REAPPLY_DELAYS_MS) {
+            mainHandler.postDelayed(reapplyRunnable, delay);
         }
     }
 
@@ -101,7 +158,7 @@ public class AudioDeviceModule extends NativeAudioDeviceModuleSpec implements Pe
     @DoNotStrip
     public void initAudioDevices() {
         GxyLogger.d(TAG, "initAudioDevices() on thread: " + Thread.currentThread().getName());
-        processAudioDevices(null, true);
+        processAudioDevices(null, true, false);
     }
 
     @Override
@@ -111,10 +168,10 @@ public class AudioDeviceModule extends NativeAudioDeviceModuleSpec implements Pe
         Integer intDeviceId = deviceId == null ? null : deviceId.intValue();
         GxyLogger.d(TAG,
                 "handleDevicesChange() deviceId: " + intDeviceId + " on thread: " + Thread.currentThread().getName());
-        processAudioDevices(intDeviceId, false);
+        processAudioDevices(intDeviceId, false, false);
     }
 
-    private void processAudioDevices(Integer deviceId, boolean isInitialize) {
+    private void processAudioDevices(Integer deviceId, boolean isInitialize, boolean force) {
         GxyLogger.d(TAG, "processAudioDevices() deviceId: " + deviceId);
         try {
             AudioManager audioManager = getAudioManager();
@@ -131,8 +188,24 @@ public class AudioDeviceModule extends NativeAudioDeviceModuleSpec implements Pe
             if (deviceId != null) {
                 selectedDevice = findDeviceById(devices, deviceId);
             }
+            boolean explicitChoice = selectedDevice != null;
 
-            AudioDeviceGroup selectedGroup;
+            AudioDeviceGroup selectedGroup = null;
+
+            // When no device is given, prefer the group that was in use before
+            // (e.g. a Bluetooth headset used before a phone call) as soon as it
+            // is available again.
+            if (!explicitChoice) {
+                selectedGroup = findPreferredGroup(devices);
+                if (selectedGroup != null) {
+                    selectedDevice = AudioHelper.getDeviceByGroup(devices, selectedGroup);
+                    if (selectedDevice == null) {
+                        selectedGroup = null;
+                    } else {
+                        GxyLogger.d(TAG, "Selected preferred group: " + selectedGroup.getType());
+                    }
+                }
+            }
 
             // If no device found by ID, select default
             if (selectedDevice == null) {
@@ -152,13 +225,26 @@ public class AudioDeviceModule extends NativeAudioDeviceModuleSpec implements Pe
                 selectedDevice = AudioHelper.getDeviceByGroup(devices, selectedGroup);
 
                 GxyLogger.d(TAG, "Selected default device: " + selectedDevice);
-            } else {
+            } else if (explicitChoice) {
                 GxyLogger.d(TAG, "Selected device by id: " + selectedDevice);
                 selectedGroup = AudioHelper.getGroupByDeviceType(selectedDevice.getType());
             }
+
+            if (explicitChoice
+                    || BLUETOOTH_GROUP.getType().equals(selectedGroup.getType())
+                    || AudioHelper.HEADPHONES_GROUP.getType().equals(selectedGroup.getType())) {
+                preferredGroupType = selectedGroup.getType();
+            }
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 AudioDeviceInfo currentDevice = getAudioManager().getCommunicationDevice();
-                if (currentDevice == null || selectedDevice.getId() != currentDevice.getId()) {
+                // getCommunicationDevice() shows the device the system has active now,
+                // not the client route. After Bluetooth SCO the client route can stay
+                // on bt_sco with an empty address, and the sound goes silent. Set the
+                // device again for every non-Bluetooth choice to replace that route.
+                boolean nonBluetooth = !BLUETOOTH_GROUP.getType().equals(selectedGroup.getType());
+                if (force || nonBluetooth || currentDevice == null
+                        || selectedDevice.getId() != currentDevice.getId()) {
                     setAudioDevice(selectedDevice);
                 }
             } else {
@@ -216,6 +302,22 @@ public class AudioDeviceModule extends NativeAudioDeviceModuleSpec implements Pe
                 // pre-S getDevices() path) - otherwise they'd be reported to JS as "earpiece".
                 .filter(device -> AudioHelper.isSupportedType(device.getType()))
                 .toArray(AudioDeviceInfo[]::new);
+    }
+
+    private AudioDeviceGroup findPreferredGroup(AudioDeviceInfo[] devices) {
+        if (preferredGroupType == null || preferredGroupType.isEmpty()) {
+            return null;
+        }
+        for (AudioDeviceGroup group : AudioHelper.ALL_DEVICE_GROUPS) {
+            if (!group.getType().equals(preferredGroupType)) {
+                continue;
+            }
+            if (AudioHelper.getDeviceByGroup(devices, group) != null) {
+                return group;
+            }
+            return null;
+        }
+        return null;
     }
 
     private AudioDeviceGroup selectDefaultGroup(AudioDeviceInfo[] devices) {
@@ -276,7 +378,13 @@ public class AudioDeviceModule extends NativeAudioDeviceModuleSpec implements Pe
             AudioModeKeeper.enterCommunication(audioManager);
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                audioManager.setCommunicationDevice(device);
+                boolean ok = audioManager.setCommunicationDevice(device);
+                GxyLogger.d(TAG, "setCommunicationDevice(" + device.getType() + ") result: " + ok);
+                if (!ok && audioActive) {
+                    // The system refused the device (e.g. Bluetooth SCO is not
+                    // ready right after a call). Try again shortly.
+                    scheduleDeviceReapply();
+                }
             } else {
                 setAudioDeviceOld(audioManager, device);
             }

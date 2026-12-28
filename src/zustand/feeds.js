@@ -8,7 +8,7 @@ import { SubscriberPlugin } from '../libs/subscriber-plugin';
 import api from '../services/Api';
 import AudioBridge from '../services/AudioBridge';
 import logger from '../services/logger';
-import { deepClone, rejectTimeoutPromise } from '../tools';
+import { deepClone, rejectTimeoutPromise, sleep } from '../tools';
 import { useRoomStore } from './fetchRooms';
 import { getStream, useMyStreamStore } from './myStream';
 import {
@@ -31,6 +31,8 @@ let exitWIP = false;
 
 let _subscriberJoined = false;
 let restartCount = 0;
+// Bumped when the room is really left; a background restart loop stops then.
+let restartToken = 0;
 
 export const useFeedsStore = create((set, get) => ({
   feedById: {},
@@ -127,7 +129,7 @@ export const useFeedsStore = create((set, get) => ({
     logger.debug(NAMESPACE, 'initFeeds janus');
 
     try {
-      await rejectTimeoutPromise(janus.init(), 3000);
+      await rejectTimeoutPromise(janus.init(), 10000);
       logger.info(NAMESPACE, 'joinRoom on janus.init');
       await Promise.all([get().initSubscriber(), get().initPublisher()]);
     } catch (error) {
@@ -281,7 +283,6 @@ export const useFeedsStore = create((set, get) => ({
       isGroup: false,
     });
     logger.debug(NAMESPACE, 'videoroom published', streams);
-    attempts = 0;
   },
 
   initSubscriber: async () => {
@@ -309,6 +310,8 @@ export const useFeedsStore = create((set, get) => ({
 
         set(
           produce(state => {
+            // The feed may already be gone after a restart/unsubscribe.
+            if (!state.feedById[id]) return;
             state.feedById[id].vOn = !!url;
             state.feedById[id].url = url;
             state.feedById[id].vWIP = false;
@@ -498,23 +501,34 @@ export const useFeedsStore = create((set, get) => ({
     logger.debug(NAMESPACE, 'restartFeeds', restartWIP, exitWIP, restartCount);
 
     if (restartWIP || exitWIP) return;
-    if (restartCount > 3) {
-      restartCount = 0;
-      set({ waitRestart: true });
-      return;
-    }
     restartWIP = true;
+    const token = restartToken;
     try {
-      await get().cleanFeeds(true);
-      await get().initFeeds();
-      restartCount = 0;
-    } catch (error) {
-      logger.error(NAMESPACE, 'Error restarting feeds', error);
-      restartCount++;
+      while (token === restartToken) {
+        try {
+          await get().cleanFeeds(true);
+          if (token !== restartToken) break;
+          await get().initFeeds();
+          if (token !== restartToken) break;
+          restartCount = 0;
+          set({ waitRestart: false });
+          break;
+        } catch (error) {
+          logger.error(NAMESPACE, 'Error restarting feeds', error);
+          restartCount++;
+          if (restartCount > 3) {
+            // Show the retry panel, but keep trying in the background: a
+            // mobile outage can last 30 minutes and nobody should need to tap.
+            set({ waitRestart: true });
+          }
+          await sleep(
+            Math.min(30000, 2000 * Math.pow(2, Math.min(4, restartCount)))
+          );
+        }
+      }
+    } finally {
       restartWIP = false;
-      await get().restartFeeds();
     }
-    restartWIP = false;
   },
 
   retryFeedsAfterWait: async () => {
@@ -525,21 +539,34 @@ export const useFeedsStore = create((set, get) => ({
   // isRestart: the room is rejoined right after, so screen-share mode is kept.
   cleanFeeds: async (isRestart = false) => {
     logger.debug(NAMESPACE, 'cleanFeeds', isRestart);
-    if (janus) {
-      logger.info(NAMESPACE, 'cleanFeeds janus');
-      try {
-        await rejectTimeoutPromise(janus.destroy(), 5000);
-      } catch (error) {
-        logger.error(NAMESPACE, 'Error destroying janus', error);
-      }
-      janus = null;
+    if (!isRestart) {
+      restartToken += 1;
     }
+    exitWIP = true;
+    try {
+      if (janus) {
+        logger.info(NAMESPACE, 'cleanFeeds janus');
+        try {
+          await rejectTimeoutPromise(janus.destroy(), 5000);
+        } catch (error) {
+          logger.error(NAMESPACE, 'Error destroying janus', error);
+        }
+        janus = null;
+      }
 
-    videoroom = null;
-    subscriber = null;
-    _subscriberJoined = false;
-    set({ feedById: {}, feedIds: [] });
-    useScreenShareStore.getState().reset(isRestart);
+      videoroom = null;
+      subscriber = null;
+      _subscriberJoined = false;
+      if (!isRestart) {
+        restartCount = 0;
+        set({ feedById: {}, feedIds: [], waitRestart: false });
+      } else {
+        set({ feedById: {}, feedIds: [] });
+      }
+      useScreenShareStore.getState().reset(isRestart);
+    } finally {
+      exitWIP = false;
+    }
   },
 
   // Audio mode / app in background: keep the screen's sound, drop its video.
@@ -642,7 +669,7 @@ export const useFeedsStore = create((set, get) => ({
     if (janus) {
       logger.info(NAMESPACE, 'reconnectMqtt janus');
       try {
-        janus.reconnectMqtt();
+        await janus.reconnectMqtt();
       } catch (error) {
         logger.error(NAMESPACE, 'Error reconnecting mqtt', error);
       }

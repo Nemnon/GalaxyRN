@@ -10128,10 +10128,17 @@ __metadata:
   languageName: node
   linkType: hard
 
-"whatwg-fetch@npm:^3.0.0":
+"whatwg-fetch@npm:3.6.20":
   version: 3.6.20
   resolution: "whatwg-fetch@npm:3.6.20"
   checksum: 10/2b4ed92acd6a7ad4f626a6cb18b14ec982bbcaf1093e6fe903b131a9c6decd14d7f9c9ca3532663c2759d1bdf01d004c77a0adfb2716a5105465c20755a8c57c
+  languageName: node
+  linkType: hard
+
+"whatwg-fetch@patch:whatwg-fetch@npm%3A3.6.20#~/.yarn/patches/whatwg-fetch-npm-3.6.20-a6f79b98c4.patch":
+  version: 3.6.20
+  resolution: "whatwg-fetch@patch:whatwg-fetch@npm%3A3.6.20#~/.yarn/patches/whatwg-fetch-npm-3.6.20-a6f79b98c4.patch::version=3.6.20&hash=4e3a4f"
+  checksum: 10/55a2607e718ccaf5f512670d8b88576999ed84bd3695d492036baaa9a756ed6ca0610b0f52ebf958bd5d60f2a40b2d3a4162bdcf9e5f92f72188d6461ee2401e
   languageName: node
   linkType: hard
 

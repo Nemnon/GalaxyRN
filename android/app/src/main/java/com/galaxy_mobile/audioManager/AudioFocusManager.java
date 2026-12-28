@@ -4,6 +4,8 @@ import android.content.Context;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
+import android.os.Handler;
+import android.os.Looper;
 import com.galaxy_mobile.logger.GxyLogger;
 import androidx.annotation.NonNull;
 
@@ -15,10 +17,22 @@ public class AudioFocusManager {
     private static final int CONTENT_TYPE = AudioAttributes.CONTENT_TYPE_SPEECH;
     private static final int USAGE_TYPE = AudioAttributes.USAGE_VOICE_COMMUNICATION;
 
+    // A phone call that just ended may still hold audio focus for a moment.
+    private static final int MAX_FOCUS_RETRIES = 5;
     private final Context context;
     private final AudioManager audioManager;
+    private final Handler handler = new Handler(Looper.getMainLooper());
     private AudioFocusRequest audioFocusRequest;
     private boolean hasAudioFocus = false;
+    private boolean wantFocus = false;
+    private int focusRetryCount = 0;
+    private final Runnable retryRunnable = () -> {
+        if (!wantFocus || hasAudioFocus) {
+            return;
+        }
+        GxyLogger.i(TAG, "retrying requestAudioFocus, attempt " + focusRetryCount);
+        requestAudioFocusInternal();
+    };
 
     public AudioFocusManager(@NonNull ReactContext context) {
         this.context = context.getApplicationContext();
@@ -29,6 +43,13 @@ public class AudioFocusManager {
     }
 
     public boolean requestAudioFocus() {
+        wantFocus = true;
+        focusRetryCount = 0;
+        handler.removeCallbacks(retryRunnable);
+        return requestAudioFocusInternal();
+    }
+
+    private boolean requestAudioFocusInternal() {
         if (audioManager == null) {
             GxyLogger.e(TAG, "Cannot request audio focus: AudioManager is null");
             return false;
@@ -54,14 +75,35 @@ public class AudioFocusManager {
             GxyLogger.i(TAG, "requestAudioFocus(): result = " + resultStr);
 
             hasAudioFocus = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+            if (hasAudioFocus) {
+                focusRetryCount = 0;
+            } else {
+                scheduleFocusRetry();
+            }
             return hasAudioFocus;
         } catch (Exception e) {
             GxyLogger.e(TAG, "Error requesting audio focus", e);
+            scheduleFocusRetry();
             return false;
         }
     }
 
-    public void abandonAudioFocus() {   
+    private void scheduleFocusRetry() {
+        if (!wantFocus || hasAudioFocus) {
+            return;
+        }
+        if (focusRetryCount >= MAX_FOCUS_RETRIES) {
+            return;
+        }
+        focusRetryCount++;
+        handler.removeCallbacks(retryRunnable);
+        handler.postDelayed(retryRunnable, 800L * focusRetryCount);
+    }
+
+    public void abandonAudioFocus() {
+        wantFocus = false;
+        focusRetryCount = 0;
+        handler.removeCallbacks(retryRunnable);
         if (audioManager == null || audioFocusRequest == null) {
             GxyLogger.d(TAG, "Cannot abandon: AudioManager or AudioFocusRequest is null");
             return;
@@ -85,6 +127,9 @@ public class AudioFocusManager {
         GxyLogger.i(TAG, "onAudioFocusChange: " + getFocusChangeString(focusChange)
                 + ", mode: " + (audioManager != null ? audioManager.getMode() : -1));
         hasAudioFocus = focusChange == AudioManager.AUDIOFOCUS_GAIN;
+        if (hasAudioFocus) {
+            focusRetryCount = 0;
+        }
     }
 
     private String getFocusChangeString(int focusChange) {
