@@ -1,0 +1,84 @@
+name: Release APK
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.11.0'
+          cache: 'yarn'
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Android SDK packages
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.0.12674087" "build-tools;36.0.0" "platforms;android-36" >/dev/null
+
+      - name: Write .env
+        env:
+          ENV_FILE_B64: ${{ secrets.ENV_FILE_B64 }}
+        run: |
+          if [ -z "$ENV_FILE_B64" ]; then
+            echo "::error::Secret ENV_FILE_B64 is not set"
+            exit 1
+          fi
+          echo "$ENV_FILE_B64" | base64 -d > .env
+
+      - name: Write release keystore
+        env:
+          KEYSTORE_JKS_B64: ${{ secrets.KEYSTORE_JKS_B64 }}
+          KEYSTORE_PROPERTIES_B64: ${{ secrets.KEYSTORE_PROPERTIES_B64 }}
+        run: |
+          if [ -z "$KEYSTORE_JKS_B64" ] || [ -z "$KEYSTORE_PROPERTIES_B64" ]; then
+            echo "::error::Secrets KEYSTORE_JKS_B64 / KEYSTORE_PROPERTIES_B64 are not set"
+            exit 1
+          fi
+          echo "$KEYSTORE_JKS_B64" | base64 -d > android/app/keystore-test.jks
+          echo "$KEYSTORE_PROPERTIES_B64" | base64 -d > android/keystore-new.properties
+
+      - name: Assemble release APK
+        working-directory: android
+        env:
+          SENTRY_DISABLE_AUTO_UPLOAD: 'true'
+          SENTRY_DISABLE_NATIVE_DEBUG_UPLOAD: 'true'
+        run: ./gradlew assembleRelease --no-daemon --console=plain
+
+      - name: Copy APK
+        run: cp android/app/build/outputs/apk/release/app-release.apk GalaxyRN-release.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GalaxyRN-release-apk
+          path: GalaxyRN-release.apk
+          retention-days: 30
+
+      - name: Publish APK to rolling release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view apk-latest >/dev/null 2>&1 || gh release create apk-latest --prerelease --title "Последний APK" --notes "APK собирается автоматически из ветки master."
+          gh release upload apk-latest GalaxyRN-release.apk --clobber
